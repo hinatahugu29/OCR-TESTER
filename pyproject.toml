@@ -1,0 +1,25 @@
+[project]
+name = "local-ocr-studio"
+version = "0.1.0"
+description = "OCRia-nano-1 (LiteParse) を使ったローカル文書変換デスクトップアプリ"
+requires-python = ">=3.11"
+dependencies = [
+    "liteparse>=2.21",
+    "PySide6>=6.8",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-qt", "pyinstaller", "pymupdf", "pillow", "openpyxl"]
+
+[project.gui-scripts]
+local-ocr-studio = "local_ocr_studio.app:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["local_ocr_studio"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
