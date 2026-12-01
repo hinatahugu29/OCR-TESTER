@@ -5,8 +5,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QSettings, QSize, Qt
-from PySide6.QtGui import QAction, QGuiApplication, QIcon, QKeySequence, QPixmap
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence, QPixmap, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QTabWidget,
     QTextBrowser,
+    QTextEdit,
     QToolBar,
     QVBoxLayout,
     QWidget,
@@ -42,7 +43,11 @@ from .engine import (
     model_dir,
     model_installed,
 )
+from .batch_save import BatchItem, BatchSaveDialog, save_batch
+from .layout import anchor_text, block_at, block_containing
 from .model_setup import ModelSetupDialog
+from .page_view import PageView
+from .tables_panel import TablesPanel
 from .text_utils import markdown_to_plain
 from .workers import ConvertWorker, RenderWorker
 
@@ -83,13 +88,15 @@ class DropHint(QLabel):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, engine: Optional[Engine] = None, check_model: bool = True) -> None:
+    def __init__(self, engine: Optional[Engine] = None, check_model: bool = True,
+                 settings: Optional[QSettings] = None) -> None:
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.resize(1400, 860)
         self.setAcceptDrops(True)
-        self.settings = QSettings("LocalOCRStudio", "LocalOCRStudio")
+        self.settings = settings or QSettings("LocalOCRStudio", "LocalOCRStudio")
         self.entries: dict[str, FileEntry] = {}
+        self._syncing = False  # 連動表示の処理中(シグナルの往復を防ぐ)
 
         self.engine = engine or Engine()
         self.convert_worker = ConvertWorker(self.engine)
@@ -131,6 +138,8 @@ class MainWindow(QMainWindow):
         self.copy_txt_act = act("テキストをコピー", self.copy_plain, None,
                                 "見出し記号を外し、表はタブ区切り（Excelに貼れる形）でコピー")
         self.save_act = act("保存…", self.save_result, QKeySequence.Save, "Markdown / テキストで保存 (Ctrl+S)")
+        self.batch_save_act = act("一括保存…", self.batch_save, "Ctrl+Shift+S",
+                                  "変換済みのファイルをまとめてフォルダに保存")
         self.model_act = act("OCRモデルの導入…", self.show_model_setup)
         self.license_act = act("ライセンス情報", self.show_licenses)
 
@@ -140,7 +149,7 @@ class MainWindow(QMainWindow):
         tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
         self.addToolBar(tb)
         for a in (self.open_act, None, self.convert_act, self.convert_all_act, self.cancel_act, None,
-                  self.copy_md_act, self.copy_txt_act, self.save_act, None):
+                  self.copy_md_act, self.copy_txt_act, self.save_act, self.batch_save_act, None):
             tb.addSeparator() if a is None else tb.addAction(a)
         self.strip_hf = QCheckBox("ヘッダー・フッターを除去")
         self.strip_hf.setToolTip("ページ上下の繰り返し要素（ページ番号など）を取り除きます。\n"
@@ -150,12 +159,18 @@ class MainWindow(QMainWindow):
         self.auto_convert = QCheckBox("追加したら自動で変換")
         self.auto_convert.setChecked(self.settings.value("auto_convert", True, type=bool))
         self.auto_convert.toggled.connect(lambda v: self.settings.setValue("auto_convert", v))
+        self.reread = QCheckBox("低信頼度の行を読み直す")
+        self.reread.setToolTip("自信度の低い行を日本語用・英語用の両方の認識器で読み直します。\n"
+                               "「¥」の誤認識や、英語の多い行に混ざった日本語の崩れを減らします。")
+        self.reread.setChecked(self.settings.value("reread", True, type=bool))
+        self.reread.toggled.connect(lambda v: self.settings.setValue("reread", v))
+        tb.addWidget(self.reread)
         tb.addWidget(self.strip_hf)
         tb.addWidget(self.auto_convert)
 
         menu = self.menuBar()
         file_menu = menu.addMenu("ファイル")
-        for a in (self.open_act, self.save_act, None, self.remove_act):
+        for a in (self.open_act, self.save_act, self.batch_save_act, None, self.remove_act):
             file_menu.addSeparator() if a is None else file_menu.addAction(a)
         help_menu = menu.addMenu("ヘルプ")
         help_menu.addAction(self.model_act)
@@ -180,22 +195,35 @@ class MainWindow(QMainWindow):
         self.file_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.file_list.customContextMenuRequested.connect(self._file_menu)
 
-        # 中央: ページ画像
-        self.page_list = QListWidget()
-        self.page_list.setViewMode(QListWidget.IconMode)  # ページ番号を画像の下に出す
-        self.page_list.setFlow(QListWidget.TopToBottom)
-        self.page_list.setWrapping(False)
-        self.page_list.setMovement(QListWidget.Static)
-        self.page_list.setIconSize(QSize(240, 340))
-        self.page_list.setSpacing(6)
-        self.page_list.setUniformItemSizes(True)
+        # 中央: ページ画像(枠・要確認の重ね表示)
+        self.page_view = PageView()
+        self.page_view.block_clicked.connect(self._on_block_clicked)
         self.page_status = QLabel()
-        self.page_status.setAlignment(Qt.AlignCenter)
+        self.show_blocks = QCheckBox("枠")
+        self.show_blocks.setToolTip("見出し(青)・段落(緑)・表(橙)・図(紫)の範囲を表示\n枠をクリックすると変換結果の該当箇所へ移動")
+        self.show_blocks.setChecked(self.settings.value("show_blocks", True, type=bool))
+        self.show_blocks.toggled.connect(self.page_view.set_show_blocks)
+        self.show_blocks.toggled.connect(lambda v: self.settings.setValue("show_blocks", v))
+        self.show_low_conf = QCheckBox("要確認")
+        self.show_low_conf.setToolTip("OCRの信頼度が低い行を黄色で表示（誤認識の可能性あり）\n読み直しで修正した行は水色で表示")
+        self.show_low_conf.setChecked(self.settings.value("show_low_conf", True, type=bool))
+        self.show_low_conf.toggled.connect(self.page_view.set_show_low_conf)
+        self.show_low_conf.toggled.connect(lambda v: self.settings.setValue("show_low_conf", v))
+        self.page_view.set_show_blocks(self.show_blocks.isChecked())
+        self.page_view.set_show_low_conf(self.show_low_conf.isChecked())
+        fit_btn = QPushButton("幅に合わせる")
+        fit_btn.setToolTip("Ctrl+ホイールで拡大・縮小")
+        fit_btn.clicked.connect(self.page_view.reset_zoom)
+        page_bar = QHBoxLayout()
+        page_bar.addWidget(self.page_status, 1)
+        page_bar.addWidget(self.show_blocks)
+        page_bar.addWidget(self.show_low_conf)
+        page_bar.addWidget(fit_btn)
         pages_box = QWidget()
         pl = QVBoxLayout(pages_box)
         pl.setContentsMargins(0, 0, 0, 0)
-        pl.addWidget(self.page_status)
-        pl.addWidget(self.page_list)
+        pl.addLayout(page_bar)
+        pl.addWidget(self.page_view)
 
         # 右: 変換結果
         self.result_header = QLabel()
@@ -206,9 +234,15 @@ class MainWindow(QMainWindow):
         self.editor = QPlainTextEdit()
         self.editor.setPlaceholderText("変換結果（Markdown）がここに表示されます。編集もできます。")
         self.editor.textChanged.connect(self._on_edited)
+        self.editor.cursorPositionChanged.connect(self._on_editor_cursor)
+        self.preview.cursorPositionChanged.connect(self._on_preview_cursor)
+        self.tables_panel = TablesPanel()
+        self.tables_panel.table_selected.connect(self._on_table_selected)
+        self.tables_panel.message.connect(lambda m: self.statusBar().showMessage(m, 5000))
         self.tabs = QTabWidget()
         self.tabs.addTab(self.preview, "プレビュー")
         self.tabs.addTab(self.editor, "Markdown（編集可）")
+        self.tabs.addTab(self.tables_panel, "表")
         self.tabs.currentChanged.connect(lambda i: i == 0 and self._refresh_preview())
         result_box = QWidget()
         rl = QVBoxLayout(result_box)
@@ -220,7 +254,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(self.file_list)
         splitter.addWidget(pages_box)
         splitter.addWidget(result_box)
-        splitter.setSizes([260, 300, 840])
+        splitter.setSizes([240, 560, 600])
 
         self.stack = QStackedWidget()
         self.stack.addWidget(DropHint())
@@ -270,6 +304,7 @@ class MainWindow(QMainWindow):
         has_result = bool(cur and cur.markdown)
         for a in (self.copy_md_act, self.copy_txt_act, self.save_act):
             a.setEnabled(has_result)
+        self.batch_save_act.setEnabled(any(e.result for e in self.entries.values()))
 
     def _item(self, path: str) -> Optional[QListWidgetItem]:
         for i in range(self.file_list.count()):
@@ -343,7 +378,8 @@ class MainWindow(QMainWindow):
 
     # ---------- 変換 ----------
     def _options(self, password: Optional[str] = None) -> ConvertOptions:
-        return ConvertOptions(keep_headers_footers=not self.strip_hf.isChecked(), password=password)
+        return ConvertOptions(keep_headers_footers=not self.strip_hf.isChecked(), password=password,
+                              reread=self.reread.isChecked())
 
     def _enqueue(self, path: str, password: Optional[str] = None) -> None:
         self._set_status(path, "waiting")
@@ -422,30 +458,40 @@ class MainWindow(QMainWindow):
         r = entry.result
         if r:
             ocr = f"（OCR {len(r.ocr_pages)}ページ）" if r.ocr_pages else ""
-            self.result_header.setText(f"{entry.path.name} ― {r.total_pages}ページ{ocr}・{r.elapsed:.1f}秒")
+            fixed = f"・読み直し {len(r.corrections)}行" if r.corrections else ""
+            self.result_header.setText(f"{entry.path.name} ― {r.total_pages}ページ{ocr}・{r.elapsed:.1f}秒{fixed}")
         else:
             label = STATUS_TEXT[entry.status] + (f": {entry.detail}" if entry.detail else "")
             self.result_header.setText(f"{entry.path.name} ― {label}")
 
     def _show_current(self) -> None:
         entry = self._current_entry()
+        self._syncing = True
         self.editor.blockSignals(True)
         if entry is None:
             self.result_header.clear()
             self.editor.clear()
             self.preview.clear()
-            self.page_list.clear()
+            self.page_view.clear_document()
             self.page_status.clear()
+            self.tables_panel.set_tables([], None)
         else:
             self._show_header(entry)
             self.editor.setPlainText(entry.markdown)
             self._refresh_preview()
+            self.tables_panel.set_tables(entry.result.tables if entry.result else [],
+                                         entry.path if entry.result else None)
             self._show_pages(entry)
+        tables = len(entry.result.tables) if entry and entry.result else 0
+        self.tabs.setTabText(2, f"表（{tables}）" if tables else "表")
         self.editor.blockSignals(False)
+        self._syncing = False
         self._update_actions()
 
     def _refresh_preview(self) -> None:
+        self._syncing = True
         self.preview.setMarkdown(self.editor.toPlainText())
+        self._syncing = False
 
     def _on_edited(self) -> None:
         entry = self._current_entry()
@@ -453,19 +499,21 @@ class MainWindow(QMainWindow):
             entry.markdown = self.editor.toPlainText()
 
     def _show_pages(self, entry: FileEntry) -> None:
-        self.page_list.clear()
         if entry.pages:
             self._fill_pages(entry)
         else:
+            self.page_view.clear_document()
             self.page_status.setText("ページ画像を作成中…")
             self.render_worker.request(str(entry.path))
 
     def _fill_pages(self, entry: FileEntry) -> None:
-        self.page_status.setText(f"{len(entry.pages)}ページ")
-        ocr = set(entry.result.ocr_pages) if entry.result else set()
-        for i, pm in enumerate(entry.pages, 1):
-            item = QListWidgetItem(QIcon(pm), f"p.{i}" + ("  OCR" if i in ocr else ""))
-            self.page_list.addItem(item)
+        r = entry.result
+        lines = [ln for p in r.pages for ln in p.low_confidence] if r else []
+        low = sum(1 for ln in lines if not ln.resolved)
+        fixed = sum(1 for ln in lines if ln.resolved)
+        self.page_status.setText(f"{len(entry.pages)}ページ" + (f"・要確認 {low}行" if low else "")
+                                 + (f"・修正 {fixed}行" if fixed else ""))
+        self.page_view.set_pages(entry.pages, r.pages if r else [], set(r.ocr_pages) if r else set())
 
     def _on_rendered(self, path: str, images: list) -> None:
         entry = self.entries.get(path)
@@ -475,15 +523,107 @@ class MainWindow(QMainWindow):
         for data in images:
             pm = QPixmap()
             pm.loadFromData(data)
-            pages.append(pm.scaled(480, 680, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            pages.append(pm)
         entry.pages = pages
         if self._current_entry() is entry:
-            self.page_list.clear()
             self._fill_pages(entry)
 
     def _on_render_failed(self, path: str, message: str) -> None:
         if (e := self._current_entry()) and str(e.path) == path:
             self.page_status.setText(message if len(message) < 60 else "プレビューを作成できません")
+
+    # ---------- ページと変換結果の連動 ----------
+    def _md_range(self, entry: FileEntry, block) -> Optional[tuple[int, int]]:
+        if entry.markdown == entry.result.markdown and block.md_start is not None:
+            return block.md_start, block.md_end
+        a = anchor_text(block, entry.result.tables)  # 編集後は文字列で探し直す
+        pos = entry.markdown.find(a) if a else -1
+        if pos < 0:
+            return None
+        return entry.markdown.rfind("\n", 0, pos) + 1, pos + len(a)
+
+    def _on_block_clicked(self, page: int, index: int) -> None:
+        entry = self._current_entry()
+        if not entry or not entry.result:
+            return
+        block = entry.result.pages[page].blocks[index]
+        self.page_view.highlight(page, index, scroll=False)
+        self._syncing = True
+        try:
+            if block.table_index is not None:
+                self.tables_panel.select(block.table_index)
+            if rng := self._md_range(entry, block):
+                self._highlight_editor(*rng)
+            self._highlight_preview(anchor_text(block, entry.result.tables))
+        finally:
+            self._syncing = False
+
+    def _highlight_editor(self, start: int, end: int) -> None:
+        cur = self.editor.textCursor()
+        cur.setPosition(min(start, len(self.editor.toPlainText())))
+        self.editor.setTextCursor(cur)
+        self.editor.centerCursor()
+        sel = QTextEdit.ExtraSelection()
+        sel.format = self._highlight_format()
+        c = QTextCursor(self.editor.document())  # sel.cursor は値のコピーを返すので先に作って代入
+        c.setPosition(start)
+        c.setPosition(min(end, len(self.editor.toPlainText())), QTextCursor.KeepAnchor)
+        sel.cursor = c
+        self.editor.setExtraSelections([sel])
+
+    def _highlight_preview(self, anchor: str) -> None:
+        if not anchor:
+            self.preview.setExtraSelections([])
+            return
+        found = self.preview.document().find(anchor)
+        if found.isNull():
+            self.preview.setExtraSelections([])
+            return
+        sel = QTextEdit.ExtraSelection()
+        sel.format = self._highlight_format()
+        c = QTextCursor(found)
+        if table := found.currentTable():  # 表は全体を強調
+            c.setPosition(table.firstPosition())
+            c.setPosition(table.lastPosition(), QTextCursor.KeepAnchor)
+        else:
+            c.movePosition(QTextCursor.StartOfBlock)
+            c.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+        sel.cursor = c
+        self.preview.setExtraSelections([sel])
+        self.preview.setTextCursor(QTextCursor(found))
+        self.preview.ensureCursorVisible()
+
+    @staticmethod
+    def _highlight_format() -> QTextCharFormat:
+        fmt = QTextCharFormat()
+        fmt.setBackground(QColor(250, 204, 21, 120))
+        return fmt
+
+    def _on_editor_cursor(self) -> None:
+        entry = self._current_entry()
+        if self._syncing or not entry or not entry.result or entry.markdown != entry.result.markdown:
+            return
+        self.editor.setExtraSelections([])
+        if hit := block_at(entry.result.pages, self.editor.textCursor().position()):
+            self.page_view.highlight(*hit)
+
+    def _on_preview_cursor(self) -> None:
+        entry = self._current_entry()
+        if self._syncing or not entry or not entry.result:
+            return
+        self.preview.setExtraSelections([])
+        if hit := block_containing(entry.result.pages, self.preview.textCursor().block().text()):
+            self.page_view.highlight(*hit)
+
+    def _on_table_selected(self, index: int) -> None:
+        entry = self._current_entry()
+        if self._syncing or not entry or not entry.result:
+            return
+        for pi, page in enumerate(entry.result.pages):
+            for bi, b in enumerate(page.blocks):
+                if b.table_index == index:
+                    self.page_view.highlight(pi, bi)
+                    return
 
     # ---------- 出力 ----------
     def copy_markdown(self) -> None:
@@ -508,6 +648,29 @@ class MainWindow(QMainWindow):
         text = markdown_to_plain(e.markdown) if path.lower().endswith(".txt") else e.markdown
         Path(path).write_text(text, encoding="utf-8")
         self.statusBar().showMessage(f"保存しました: {path}", 5000)
+
+    def batch_save(self) -> None:
+        done = [e for e in self.entries.values() if e.result]
+        if not done:
+            return
+        folder = self.settings.value("batch_dir", str(done[0].path.parent / "変換結果"))
+        dlg = BatchSaveDialog(len(done), folder, self)
+        if not dlg.exec():
+            return
+        s = dlg.settings()
+        if not s.folder.name:
+            return
+        self.settings.setValue("batch_dir", str(s.folder))
+        items = [BatchItem(e.path, e.markdown, e.result.tables) for e in done]
+        try:
+            saved, skipped = save_batch(items, s)
+        except OSError as ex:
+            QMessageBox.warning(self, "保存に失敗しました", str(ex))
+            return
+        msg = f"{len(saved)} ファイルを保存しました: {s.folder}"
+        if skipped:
+            msg += f"\n同じ名前のファイルがあるため {len(skipped)} 件を飛ばしました。"
+        QMessageBox.information(self, "一括保存", msg)
 
     # ---------- その他 ----------
     def show_model_setup(self) -> None:

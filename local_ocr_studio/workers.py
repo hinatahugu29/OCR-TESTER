@@ -51,7 +51,8 @@ class ConvertWorker(QThread):
                     progress=lambda done, total, p=path: self.progress.emit(p, done, total),
                     cancelled=lambda p=path: p in self._cancelled,
                 )
-                log.info("converted %s: %d pages, %.2fs", path, result.total_pages, result.elapsed)
+                log.info("converted %s: %d pages, %.2fs, %d lines re-read", path, result.total_pages,
+                         result.elapsed, len(result.corrections))
                 self.finished_file.emit(path, result)
             except ConvertCancelled:
                 self._cancelled.discard(path)
