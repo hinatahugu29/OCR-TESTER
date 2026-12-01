@@ -22,6 +22,11 @@ KIND_LABELS = {
     "grid_fallback": "表",
     "figure": "図",
     "rule": "罫線",
+    "diff_changed": "変更",
+    "diff_removed": "削除",
+    "diff_added": "追加",
+    "instruction": "修正指示",
+    "found": "該当箇所",
 }
 
 

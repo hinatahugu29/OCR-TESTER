@@ -48,6 +48,7 @@ from .batch_save import BatchItem, BatchSaveDialog, BatchSettings, save_batch
 from .layout import anchor_text, block_at, block_containing
 from .model_setup import ModelSetupDialog
 from .page_view import PageView
+from .proof_window import ProofWindow
 from .searchable_pdf import can_make as can_make_pdf
 from .searchable_pdf import write_searchable_pdf
 from .tables_panel import TablesPanel
@@ -155,6 +156,8 @@ class MainWindow(QMainWindow):
         self.watch_act = act("フォルダ監視…", self.toggle_watch, None,
                              "指定フォルダに置かれたファイルを自動で変換・保存")
         self.watch_act.setCheckable(True)
+        self.proof_act = act("校正チェック…", self.open_proof_check, "Ctrl+K",
+                             "2つの版の文言比較と、指示書（注釈）の修正指示の反映確認")
 
     def _build_ui(self) -> None:
         tb = QToolBar("メイン")
@@ -186,6 +189,7 @@ class MainWindow(QMainWindow):
         for a in (self.open_act, self.save_act, self.batch_save_act, None, self.remove_act):
             file_menu.addSeparator() if a is None else file_menu.addAction(a)
         tool_menu = menu.addMenu("ツール")
+        tool_menu.addAction(self.proof_act)
         tool_menu.addAction(self.watch_act)
         help_menu = menu.addMenu("ヘルプ")
         help_menu.addAction(self.model_act)
@@ -378,6 +382,16 @@ class MainWindow(QMainWindow):
         return added
 
     # ---------- フォルダ監視 ----------
+    def open_proof_check(self) -> None:
+        """一覧で2つ選んでいれば、上を基準・下を比較対象として開く。"""
+        rows = sorted(self.file_list.row(i) for i in self.file_list.selectedItems())
+        paths = [Path(self.file_list.item(r).data(PathRole)) for r in rows]
+        win = ProofWindow(self, *(paths[:2] if len(paths) >= 2 else []))
+        win.setAttribute(Qt.WA_DeleteOnClose)
+        win.show()
+        if len(paths) >= 2 and self.model_ready:
+            win.run_check()
+
     def toggle_watch(self) -> None:
         if self.watcher.active:
             self.stop_watch()

@@ -30,7 +30,7 @@ def main() -> int:
     sys.excepthook = lambda *exc: logging.getLogger("unhandled").error("unhandled", exc_info=exc)
     ensure_libreoffice_on_path()
 
-    if "--convert" in sys.argv:  # 画面を出さずに変換する
+    if "--convert" in sys.argv or "--proof" in sys.argv:  # 画面を出さずに変換・校正チェックする
         from PySide6.QtGui import QGuiApplication
 
         from .cli import run

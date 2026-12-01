@@ -53,3 +53,6 @@ Desktop.ini
 # Temporary exports
 tmp/
 output/
+
+# 業務の実データ(公開リポジトリに上げない)
+PDF_sample/

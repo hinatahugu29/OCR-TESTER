@@ -25,8 +25,15 @@ KIND_COLORS = {
     "merged_table": QColor(234, 88, 12),
     "grid_fallback": QColor(234, 88, 12),
     "figure": QColor(147, 51, 234),
+    # 校正チェック
+    "diff_changed": QColor(234, 88, 12),
+    "diff_removed": QColor(225, 29, 72),
+    "diff_added": QColor(22, 163, 74),
+    "instruction": QColor(147, 51, 234),
+    "found": QColor(37, 99, 235),
 }
 DEFAULT_COLOR = QColor(100, 116, 139)
+PROOF_KINDS = {"diff_changed", "diff_removed", "diff_added", "instruction", "found"}
 LOW_CONF_COLOR = QColor(250, 204, 21, 110)
 REREAD_COLOR = QColor(56, 189, 248, 90)  # 読み直しで修正した行
 HIGHLIGHT_COLOR = QColor(220, 38, 38)
@@ -119,7 +126,7 @@ class PageView(QGraphicsView):
             for bi, b in enumerate(layout.blocks):
                 rect = QRectF(b.box.x * s, b.box.y * s, b.box.w * s, b.box.h * s)
                 item = BlockItem(rect, KIND_COLORS.get(b.kind, DEFAULT_COLOR), pi, bi, self)
-                item.setToolTip(b.label)
+                item.setToolTip(f"{b.label}: {b.text[:80]}" if b.kind in PROOF_KINDS else b.label)
                 item.setParentItem(page_item)
                 item.setVisible(self.show_blocks)
                 self._blocks[(pi, bi)] = item

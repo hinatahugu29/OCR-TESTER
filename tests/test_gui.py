@@ -78,7 +78,7 @@ def test_block_click_links_result_and_tables(window, qtbot, samples):
 def test_folder_add_and_edit(window, qtbot, samples):
     window.auto_convert.setChecked(False)
     window.add_paths([samples])
-    assert len(window.entries) == 6
+    assert len(window.entries) == len(list(samples.rglob("*.pdf")))  # サブフォルダも含む
     assert all(e.status == "new" for e in window.entries.values())
     window.convert_all()
     qtbot.waitUntil(lambda: all(e.status == "done" for e in window.entries.values()), timeout=60000)

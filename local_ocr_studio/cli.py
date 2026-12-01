@@ -1,6 +1,7 @@
 """画面を出さずに変換・保存する(スクリプトやタスクスケジューラ向け)。
 
     LocalOCRStudio.exe --convert 入力... --out 保存先 [--formats md,txt,xlsx,pdf] [--overwrite]
+    LocalOCRStudio.exe --proof 基準 比較対象 --out レポート.xlsx
 
 結果はログ(%LOCALAPPDATA%\\LocalOCRStudio\\logs\\app.log)と終了コード(0=成功, 1=失敗あり, 2=引数誤り)で返す。
 """
@@ -27,7 +28,36 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def run_proof_cli(argv: list[str]) -> int:
+    """LocalOCRStudio.exe --proof 基準 比較対象 --out レポート.xlsx"""
+    from .proof import run_proof, write_report
+
+    p = argparse.ArgumentParser(prog="LocalOCRStudio --proof", exit_on_error=False)
+    p.add_argument("--proof", nargs=2, required=True, metavar=("BASE", "TARGET"))
+    p.add_argument("--out", required=True)
+    try:
+        args = p.parse_args(argv)
+    except (argparse.ArgumentError, SystemExit) as e:
+        log.error("invalid arguments: %s", e)
+        return 2
+    old, new = map(Path, args.proof)
+    if not (old.is_file() and new.is_file()):
+        log.error("file not found: %s / %s", old, new)
+        return 2
+    try:
+        r = run_proof(old, new)
+        write_report(r, Path(args.out))
+    except Exception:  # noqa: BLE001
+        log.exception("proof: failed")
+        return 1
+    log.info("proof: %d differences, %d instructions (%s) -> %s", len(r.diffs), len(r.checks),
+             ", ".join(f"{c.label}" for c in r.checks), args.out)
+    return 0
+
+
 def run(argv: list[str]) -> int:
+    if "--proof" in argv:
+        return run_proof_cli(argv)
     try:
         args = parse_args(argv)
     except (argparse.ArgumentError, SystemExit) as e:

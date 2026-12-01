@@ -2,6 +2,8 @@
 # OCRモデル(OCRia-nano-1)は同梱しない。初回起動時にアプリから導入する。
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
+# PyInstaller は進行状況を標準エラーに出すため、出力を拾うと Stop ではエラー扱いになる。成否は終了コードで見る
+$ErrorActionPreference = "Continue"
 
 & .\.venv\Scripts\pyinstaller.exe `
     --noconfirm --clean --onedir --windowed `
