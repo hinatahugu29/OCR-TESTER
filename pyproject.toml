@@ -9,10 +9,13 @@ dependencies = [
     "openpyxl>=3.1",
     "numpy",
     "onnxruntime>=1.20",
+    "pypdf[crypto]>=5",
+    "reportlab>=4",
+    "pillow",  # reportlab が必須で読み込む
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-qt", "pyinstaller", "pymupdf", "pillow"]
+dev = ["pytest", "pytest-qt", "pyinstaller", "pymupdf"]
 
 [project.gui-scripts]
 local-ocr-studio = "local_ocr_studio.app:main"

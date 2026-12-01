@@ -30,6 +30,15 @@ def main() -> int:
     sys.excepthook = lambda *exc: logging.getLogger("unhandled").error("unhandled", exc_info=exc)
     ensure_libreoffice_on_path()
 
+    if "--convert" in sys.argv:  # 画面を出さずに変換する
+        from PySide6.QtGui import QGuiApplication
+
+        from .cli import run
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        _app = QGuiApplication(sys.argv[:1])  # 読み直しの画像処理(QImage)用
+        return run(sys.argv[1:])
+
     from .main_window import MainWindow
 
     app = QApplication(sys.argv)

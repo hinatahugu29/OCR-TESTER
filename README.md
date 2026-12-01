@@ -1,4 +1,4 @@
-﻿# Local OCR Studio
+# Local OCR Studio
 
 OCRia-nano-1（LiteParse）を使い、PDF・画像・Office文書から文字と表を取り出すローカル専用のデスクトップアプリ。CPUだけで動き、ファイルを外部に送らない。
 
@@ -29,6 +29,16 @@ OCRia-nano-1 は行ごとに認識器を1つだけ選び、日本語用（CJK）
 - 合成サンプルの文字誤り率: 請求書 6.5% → 1.3%、日英混在 18.6% → 10.6%（詳細は [poc/RESULTS.md](poc/RESULTS.md)）
 - LiteParse と同じ onnxruntime.dll を使うよう `ORT_DYLIB_PATH` を起動時に設定する（同名DLLの版違いを避けるため）
 
+## 機能（Step 3）
+
+- **検索できるPDF**: スキャンPDF・画像に、OCR結果を透明テキストとして重ねたPDFを保存（見た目はそのまま、検索・コピーが可能）。読み直し後の結果が入る。日本語は PDF 標準の CID フォントを参照するだけで埋め込まない。文字レイヤーのあるページはそのまま。回転したページには文字を重ねない
+- **フォルダ監視**（ツール → フォルダ監視…）: 指定フォルダに新しく置かれたファイルを自動で変換し、保存先へ .md / .txt / 表の .xlsx / 検索できるPDF で書き出す。書き込み完了（サイズが2秒変わらない）を待ってから処理。開始時にあるファイル・自分の出力・同名の既存ファイルは対象外
+- **コマンドライン変換**（画面なし。結果はログと終了コード）:
+
+```powershell
+dist\LocalOCRStudio\LocalOCRStudio.exe --convert 入力ファイルやフォルダ --out 保存先 --formats md,xlsx,pdf
+```
+
 ## 開発
 
 ```powershell
@@ -43,7 +53,7 @@ uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
 .\build_exe.ps1
 ```
 
-`dist\LocalOCRStudio\` フォルダごと配布する（約220MB、モデルは含まない）。
+`dist\LocalOCRStudio\` フォルダごと配布する（約190MB、モデルは含まない）。
 
 ## 既知の制限
 

@@ -66,12 +66,19 @@ class LowConfidenceLine:
 
 
 @dataclass
+class OcrLine:
+    box: Box
+    text: str
+
+
+@dataclass
 class PageLayout:
     number: int
     width: float
     height: float
     blocks: list[Block] = field(default_factory=list)
     low_confidence: list[LowConfidenceLine] = field(default_factory=list)
+    ocr_lines: list[OcrLine] = field(default_factory=list)  # OCRで読んだ行(検索できるPDF用)
 
 
 @dataclass
@@ -102,6 +109,8 @@ def extract_page(page: Any, tables: list[Table]) -> PageLayout:
             block.text = "\n".join("\t".join(r) for r in rows)
         layout.blocks.append(block)
     for t in page.text_items or []:
+        if t.confidence is not None and t.text.strip():  # confidence があるのは OCR で読んだ行
+            layout.ocr_lines.append(OcrLine(Box(t.x, t.y, t.width, t.height), normalize_radicals(t.text)))
         if t.confidence is not None and t.confidence < LOW_CONFIDENCE and t.text.strip():
             layout.low_confidence.append(LowConfidenceLine(
                 Box(t.x, t.y, t.width, t.height), normalize_radicals(t.text), t.confidence))
@@ -118,6 +127,10 @@ def apply_corrections(markdown: str, page: PageLayout, tables: list[Table], corr
     Markdown は link_blocks の前に呼ぶ前提で、文字列を置き換える。
     """
     for c in corrections:
+        for ocr in page.ocr_lines:
+            if abs(ocr.box.x - c.x) < 0.01 and abs(ocr.box.y - c.y) < 0.01:
+                ocr.text = c.new
+                break
         for line in page.low_confidence:
             if abs(line.box.x - c.x) < 0.01 and abs(line.box.y - c.y) < 0.01 and line.corrected_from is None:
                 line.corrected_from, line.original_confidence = line.text, line.confidence

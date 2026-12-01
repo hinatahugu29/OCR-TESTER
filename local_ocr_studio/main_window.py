@@ -1,6 +1,7 @@
 """メインウィンドウ。"""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -43,14 +44,18 @@ from .engine import (
     model_dir,
     model_installed,
 )
-from .batch_save import BatchItem, BatchSaveDialog, save_batch
+from .batch_save import BatchItem, BatchSaveDialog, BatchSettings, save_batch
 from .layout import anchor_text, block_at, block_containing
 from .model_setup import ModelSetupDialog
 from .page_view import PageView
+from .searchable_pdf import can_make as can_make_pdf
+from .searchable_pdf import write_searchable_pdf
 from .tables_panel import TablesPanel
 from .text_utils import markdown_to_plain
+from .watcher import FolderWatcher, WatchDialog
 from .workers import ConvertWorker, RenderWorker
 
+log = logging.getLogger(__name__)
 PathRole = Qt.UserRole
 
 STATUS_TEXT = {
@@ -70,6 +75,8 @@ class FileEntry:
     status: str = "new"
     detail: str = ""
     result: Optional[ConvertResult] = None
+    password: Optional[str] = None  # パスワード付きPDFの場合(再変換・PDF出力で使う)
+    auto_save: bool = False  # フォルダ監視で追加した(変換後に自動保存する)
     markdown: str = ""  # 編集後の内容
     pages: list[QPixmap] = field(default_factory=list)
 
@@ -110,6 +117,9 @@ class MainWindow(QMainWindow):
         self.render_worker.rendered.connect(self._on_rendered)
         self.render_worker.failed.connect(self._on_render_failed)
         self.render_worker.start()
+        self.watcher = FolderWatcher(self)
+        self.watcher.file_ready.connect(self._on_watched_file)
+        self.watch_settings: Optional[BatchSettings] = None
 
         self._build_actions()
         self._build_ui()
@@ -142,6 +152,9 @@ class MainWindow(QMainWindow):
                                   "変換済みのファイルをまとめてフォルダに保存")
         self.model_act = act("OCRモデルの導入…", self.show_model_setup)
         self.license_act = act("ライセンス情報", self.show_licenses)
+        self.watch_act = act("フォルダ監視…", self.toggle_watch, None,
+                             "指定フォルダに置かれたファイルを自動で変換・保存")
+        self.watch_act.setCheckable(True)
 
     def _build_ui(self) -> None:
         tb = QToolBar("メイン")
@@ -172,6 +185,8 @@ class MainWindow(QMainWindow):
         file_menu = menu.addMenu("ファイル")
         for a in (self.open_act, self.save_act, self.batch_save_act, None, self.remove_act):
             file_menu.addSeparator() if a is None else file_menu.addAction(a)
+        tool_menu = menu.addMenu("ツール")
+        tool_menu.addAction(self.watch_act)
         help_menu = menu.addMenu("ヘルプ")
         help_menu.addAction(self.model_act)
         help_menu.addAction(self.license_act)
@@ -271,6 +286,9 @@ class MainWindow(QMainWindow):
         self.progress = QProgressBar()
         self.progress.setMaximumWidth(240)
         self.progress.hide()
+        self.watch_label = QLabel()
+        self.watch_label.hide()
+        self.statusBar().addPermanentWidget(self.watch_label)
         self.statusBar().addPermanentWidget(self.progress)
         self.statusBar().showMessage(f"{APP_NAME} {__version__}")
 
@@ -327,7 +345,7 @@ class MainWindow(QMainWindow):
         self._update_actions()
 
     # ---------- ファイル追加 ----------
-    def add_paths(self, paths: list[Path]) -> None:
+    def add_paths(self, paths: list[Path], force_convert: bool = False) -> list[str]:
         files: list[Path] = []
         for p in paths:
             if p.is_dir():
@@ -349,14 +367,66 @@ class MainWindow(QMainWindow):
         if skipped:
             self.statusBar().showMessage(f"{skipped} 件は未対応の形式のため追加しませんでした", 5000)
         if not added:
-            return
+            return []
         self.stack.setCurrentIndex(1)
         if self.file_list.currentItem() is None:
             self.file_list.setCurrentItem(self._item(added[0]))
-        if self.auto_convert.isChecked() and self.model_ready:
+        if (force_convert or self.auto_convert.isChecked()) and self.model_ready:
             for key in added:
                 self._enqueue(key)
         self._update_actions()
+        return added
+
+    # ---------- フォルダ監視 ----------
+    def toggle_watch(self) -> None:
+        if self.watcher.active:
+            self.stop_watch()
+            return
+        s = self.settings
+        formats = {k: s.value(f"watch_fmt_{k}", d, type=bool)
+                   for k, d in (("md", True), ("txt", False), ("xlsx", True), ("pdf", False))}
+        dlg = WatchDialog(s.value("watch_dir", ""), s.value("watch_out", ""), formats, self)
+        if not dlg.exec() or not self.model_ready:
+            self.watch_act.setChecked(False)
+            return
+        s.setValue("watch_dir", dlg.watch.text())
+        s.setValue("watch_out", dlg.out.text())
+        for k, v in dlg.formats().items():
+            s.setValue(f"watch_fmt_{k}", v)
+        self.start_watch(Path(dlg.watch.text()), dlg.batch_settings())
+
+    def start_watch(self, folder: Path, out: BatchSettings) -> None:
+        self.watch_settings = out
+        self.watcher.start(folder)
+        self.watch_act.setChecked(True)
+        self.watch_act.setText("フォルダ監視を停止")
+        self.watch_label.setText(f"監視中: {folder}")
+        self.watch_label.show()
+
+    def stop_watch(self) -> None:
+        self.watcher.stop()
+        self.watch_settings = None
+        self.watch_act.setChecked(False)
+        self.watch_act.setText("フォルダ監視…")
+        self.watch_label.hide()
+
+    def _on_watched_file(self, path: str) -> None:
+        for key in self.add_paths([Path(path)], force_convert=True):
+            self.entries[key].auto_save = True
+
+    def _auto_save(self, entry: FileEntry) -> None:
+        if not self.watch_settings:
+            return
+        item = BatchItem(entry.path, entry.markdown, entry.result.tables, entry.result, entry.password)
+        try:
+            saved, skipped = save_batch([item], self.watch_settings)
+        except Exception as ex:  # noqa: BLE001 - 監視は止めずに知らせる
+            log.exception("auto save failed: %s", entry.path)
+            self.statusBar().showMessage(f"自動保存に失敗: {entry.path.name}: {ex}", 10000)
+            return
+        log.info("auto saved %s: %s (skipped %d)", entry.path, [p.name for p in saved], len(skipped))
+        note = f"（同名ファイルがあり {len(skipped)} 件は保存せず）" if skipped else ""
+        self.statusBar().showMessage(f"自動保存: {entry.path.name} → {len(saved)} ファイル{note}", 8000)
 
     def open_files(self) -> None:
         start = self.settings.value("last_dir", str(Path.home()))
@@ -382,8 +452,11 @@ class MainWindow(QMainWindow):
                               reread=self.reread.isChecked())
 
     def _enqueue(self, path: str, password: Optional[str] = None) -> None:
+        entry = self.entries[path]
+        if password:
+            entry.password = password
         self._set_status(path, "waiting")
-        self.convert_worker.enqueue(path, self._options(password))
+        self.convert_worker.enqueue(path, self._options(entry.password))
 
     def convert_selected(self) -> None:
         for p in self._selected_paths():
@@ -434,6 +507,8 @@ class MainWindow(QMainWindow):
         entry.markdown = result.markdown
         self._set_status(path, "done", f"{result.total_pages}ページ・{result.elapsed:.1f}秒")
         self.statusBar().showMessage(f"変換完了: {entry.path.name}", 5000)
+        if entry.auto_save:
+            self._auto_save(entry)
         if self._current_entry() is entry:
             self._show_current()
 
@@ -641,12 +716,25 @@ class MainWindow(QMainWindow):
         if not e:
             return
         default = str(e.path.with_suffix(".md"))
-        path, flt = QFileDialog.getSaveFileName(self, "保存", default,
-                                                "Markdown (*.md);;テキスト (*.txt)")
+        filters = "Markdown (*.md);;テキスト (*.txt)"
+        if can_make_pdf(e.path):
+            filters += ";;検索できるPDF (*.pdf)"
+        path, flt = QFileDialog.getSaveFileName(self, "保存", default, filters)
         if not path:
             return
-        text = markdown_to_plain(e.markdown) if path.lower().endswith(".txt") else e.markdown
-        Path(path).write_text(text, encoding="utf-8")
+        out = Path(path)
+        try:
+            if out.suffix.lower() == ".pdf":
+                if out.resolve() == e.path.resolve():
+                    QMessageBox.warning(self, "保存できません", "元のファイルには上書きできません。別の名前を指定してください。")
+                    return
+                write_searchable_pdf(e.path, e.result, out, e.password)
+            else:
+                text = markdown_to_plain(e.markdown) if out.suffix.lower() == ".txt" else e.markdown
+                out.write_text(text, encoding="utf-8")
+        except PermissionError:
+            QMessageBox.warning(self, "保存できません", f"{out.name} に書き込めません。開いているアプリがあれば閉じてください。")
+            return
         self.statusBar().showMessage(f"保存しました: {path}", 5000)
 
     def batch_save(self) -> None:
@@ -661,7 +749,7 @@ class MainWindow(QMainWindow):
         if not s.folder.name:
             return
         self.settings.setValue("batch_dir", str(s.folder))
-        items = [BatchItem(e.path, e.markdown, e.result.tables) for e in done]
+        items = [BatchItem(e.path, e.markdown, e.result.tables, e.result, e.password) for e in done]
         try:
             saved, skipped = save_batch(items, s)
         except OSError as ex:
@@ -696,6 +784,7 @@ class MainWindow(QMainWindow):
         box.exec()
 
     def closeEvent(self, event) -> None:
+        self.watcher.stop()
         for p, e in self.entries.items():
             if e.status in ("waiting", "converting"):
                 self.convert_worker.cancel(p)
